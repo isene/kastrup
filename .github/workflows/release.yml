@@ -21,7 +21,7 @@ jobs:
             os: ubuntu-latest
             artifact: kastrup-linux-x86_64
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact: kastrup-linux-aarch64
           - target: x86_64-apple-darwin
             os: macos-latest
