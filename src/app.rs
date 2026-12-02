@@ -2927,6 +2927,22 @@ impl App {
         }
     }
 
+    /// Under gluon: X opens the message under the cursor with no picker,
+    /// since it has a link, HTML, or at most one URL in its text. gluon
+    /// then runs X off screen, and Home does not flicker.
+    pub fn browser_opens_at_once(&mut self) -> bool {
+        if matches!(&self.ai_pane, Some((_, urls)) if urls.len() > 1) {
+            return false;
+        }
+        self.ensure_full_loaded();
+        let Some(msg) = self.current_filtered_index().and_then(|i| self.filtered_messages.get(i)) else {
+            return true;
+        };
+        msg.metadata.get("link").is_some_and(|v| v.is_string())
+            || best_html_for_message(msg).is_some()
+            || extract_message_urls(&self.get_display_content(msg)).len() <= 1
+    }
+
     /// Under gluon: the inline image (V) off the screen, before another tab
     /// is drawn. The terminal keeps an image until told to drop it.
     pub fn hide_image(&mut self) {
