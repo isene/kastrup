@@ -177,7 +177,7 @@ link are used. Any other header the link asks for is left out.
 ### Search & AI
 | Key | Action |
 |-----|--------|
-| / | Search messages (notmuch + DB substring fallback) |
+| / | Search messages (notmuch + DB substring fallback). The results keep read, star and deletes current; new mail joins them on the next search |
 | `\|` | Find a word or phrase in the message on the right: every hit is lit, the pane moves to the first |
 | `,` / `;` | Next / previous hit of that find; past the last it starts over. Esc ends the find |
 | `#` | Go to a message by id — `kastrup:7957849` or `7957849` |

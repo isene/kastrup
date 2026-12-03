@@ -23,6 +23,9 @@ pub struct Filters {
     /// reaches an archived one: asking for a message by number is asking
     /// for that message, not for whichever of them is still in the inbox.
     pub message_id: Option<i64>,
+    /// Only these rows. The five-second refresh of a search reads the
+    /// rows on screen by id instead of searching again.
+    pub ids: Option<Vec<i64>>,
     pub source_id: Option<i64>,
     pub source_ids: Option<Vec<i64>>,
     pub is_read: Option<bool>,
@@ -196,6 +199,11 @@ fn build_branch_where(filters: &Filters) -> (String, Vec<Box<dyn rusqlite::types
     if let Some(id) = filters.message_id {
         parts.push("id = ?".into());
         params.push(Box::new(id));
+    }
+    if let Some(ref ids) = filters.ids {
+        // Written in, as the hidden ids are. An empty list matches nothing.
+        let list: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        parts.push(format!("id IN ({})", list.join(",")));
     }
     if let Some(sid) = filters.source_id {
         parts.push("source_id = ?".into());
@@ -2360,6 +2368,41 @@ pub(crate) mod tests {
         assert_eq!(got, want, "the same rows, each once, in the same order");
         let got: Vec<i64> = db.newest_unread(&view, 2).iter().map(|m| m.id).collect();
         assert_eq!(got, vec![both, b], "the newest two");
+    }
+
+    #[test]
+    fn a_search_refresh_reads_only_the_rows_it_shows() {
+        let _home = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join("kastrup-search-ids-test");
+        std::fs::remove_dir_all(&tmp).ok();
+        std::fs::create_dir_all(tmp.join(".kastrup")).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let db = Database::new().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO sources (id, name, plugin_type, config, capabilities, \
+                 created_at, updated_at) VALUES (76, 'ids', 'maildir', '{}', '[]', 0, 0)", [],
+            ).unwrap();
+        }
+        let t = 1_787_000_000i64;
+        let add = |ext: &str, ts: i64| {
+            db.insert_message(76, &msg(ext, "a@example.com", "me@example.com", ext, "INBOX", ts, &format!("<{ext}>"), None));
+            id_of(&db, ext)
+        };
+        let a = add("ids-a", t);
+        let b = add("ids-b", t + 1);
+        let search = Filters { content_pattern: Some("body".into()), ..Default::default() };
+        let shown = Filters { ids: Some(vec![a, b]), ..search.clone() };
+        // Mail that matches lands later: it waits for the next search.
+        let _c = add("ids-c", t + 2);
+        db.mark_as_read(a);
+        db.delete_messages(&[b]);
+        let got = db.get_messages(&shown, 2, 0);
+        assert_eq!(got.iter().map(|m| m.id).collect::<Vec<_>>(), vec![a], "b is gone, c not added");
+        assert!(got[0].read, "read state is current");
+        let none = Filters { ids: Some(vec![]), ..search };
+        assert!(db.get_messages(&none, 10, 0).is_empty(), "an empty list shows nothing");
     }
 
     #[test]

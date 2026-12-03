@@ -5417,26 +5417,18 @@ impl App {
         let old_read: Vec<bool> = self.filtered_messages.iter().map(|m| m.read).collect();
 
         // Sticky search filter wins over the current_view's rules. The
-        // periodic poll fires every 5s and used to silently overwrite
-        // search results — by re-running the saved filter here, the
-        // search list keeps refreshing as new matching messages arrive.
+        // search is not run again: over the bodies it reads 1.9 GB and
+        // holds the keys for most of a second, every time mail lands.
+        // Only the rows on screen are read again, still held to the
+        // filter, so read, star and folder stay current and a row that
+        // went away drops out. New mail that would match waits for the
+        // next search.
         if let Some(ref f) = self.active_search_filter {
-            let limit = self.config.load_limit;
-            self.filtered_messages = self.db.get_messages(f, limit, 0);
+            let shown = Filters { ids: Some(old_ids.clone()), ..f.clone() };
+            self.filtered_messages = self.db.get_messages(&shown, old_ids.len(), 0);
             self.drop_pending_deletes();
             for msg in &mut self.filtered_messages {
                 resolve_source_type(&self.source_type_map, msg);
-            }
-            // Newly arrived unread messages get put in unseen_ids so the
-            // background refresh tick can't auto-mark them read just because
-            // the cursor's index happens to land on the new row. The user
-            // has to actually navigate to them (existing render-side logic
-            // at line 1319-1322 clears the protection on navigate-away-and-back).
-            let old_id_set: HashSet<i64> = old_ids.iter().copied().collect();
-            for msg in &self.filtered_messages {
-                if !msg.read && !old_id_set.contains(&msg.id) {
-                    self.unseen_ids.insert(msg.id);
-                }
             }
             // Mute warnings about unread caches we don't use here.
             let _ = old_read;
@@ -8528,7 +8520,10 @@ impl App {
             return;
         }
         self.active_search_label = "hidden mail".to_string();
-        self.active_search_filter = Some(Filters { snoozed: true, ..Default::default() });
+        let hidden = Filters { snoozed: true, ..Default::default() };
+        // The refresh below only reads again the rows already listed.
+        self.filtered_messages = self.db.get_messages(&hidden, self.config.load_limit, 0);
+        self.active_search_filter = Some(hidden);
         self.index = 0;
         self.show_threaded = false;
         self.refresh_current_view();
@@ -8658,8 +8653,8 @@ impl App {
         }
         // A hit deep inside a conversation is worth little without the
         // conversation, so widen to whole threads. The widened set becomes the
-        // sticky filter: the five-second reconciliation re-runs it, and a
-        // hand-built list would be blanked.
+        // sticky filter: the five-second reconciliation holds the rows on
+        // screen to it, and a hand-built list would be blanked.
         let mut hit = self.filtered_messages.first().map(|m| m.id);
         let mut threads = 0usize;
         if n > 0 {
