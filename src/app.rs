@@ -308,6 +308,54 @@ fn count_drafts(conn: &rusqlite::Connection, dir: &std::path::Path, in_flight: &
     (n, unsent)
 }
 
+/// When a draft file went stale: the time of the user's newest message
+/// in its thread sent after `since` (the file's mtime). An `.eml` finds
+/// the thread through `X-Kastrup-Reply-To`: the same thread_id, a sent
+/// copy hung under it, or a reply naming its Message-ID. A `.workspace`
+/// finds it through `Conv:`. Other kinds are never stale. One query,
+/// run only when `+` opens.
+fn answered_after(conn: &rusqlite::Connection, kind: DraftKind, data: &str, since: i64, mine: &[Identity]) -> Option<i64> {
+    let (sql, key) = match kind {
+        DraftKind::Email => (
+            "SELECT m.timestamp, m.sender FROM messages t JOIN messages m \
+             ON m.id != t.id AND m.timestamp > ?2 AND (m.parent_id = t.id OR m.thread_id = t.thread_id \
+             OR (coalesce(t.thread_id, '') != '' AND instr(coalesce(m.metadata, ''), t.thread_id) > 0)) \
+             WHERE t.id = ?1 ORDER BY m.timestamp DESC",
+            take_kastrup_link_headers(data).1?.to_string(),
+        ),
+        DraftKind::Workspace => (
+            "SELECT timestamp, sender FROM messages WHERE timestamp > ?2 AND \
+             CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.conversation_id') END = ?1 \
+             ORDER BY timestamp DESC",
+            parse_chat_conv(data)?,
+        ),
+        _ => return None,
+    };
+    // Mail rows carry an address, Workspace rows the display name.
+    let is_mine = |sender: &str| {
+        let s = sender.trim().to_lowercase();
+        mine.iter().any(|i| (!i.email.is_empty() && s.contains(&i.email.to_lowercase()))
+            || (!i.name.is_empty() && s == i.name.to_lowercase()))
+    };
+    let mut stmt = conn.prepare(sql).ok()?;
+    let mut rows = stmt.query(rusqlite::params![key, since]).ok()?;
+    while let Ok(Some(r)) = rows.next() {
+        let (ts, sender): (i64, String) = (r.get(0).ok()?, r.get(1).ok()?);
+        if is_mine(&sender) { return Some(ts); }
+    }
+    None
+}
+
+/// The time an answer went: "09:12" today, "02 Dec 09:12" before.
+fn fmt_answered(ts: i64, now: i64) -> String {
+    let off = local_utc_offset();
+    if (ts + off).div_euclid(86_400) == (now + off).div_euclid(86_400) {
+        format_timestamp(ts, "%H:%M")
+    } else {
+        format_timestamp(ts, "%d %b %H:%M")
+    }
+}
+
 /// The dark grey a tagged row stands on, here and at gluon's Home.
 pub const TAG_BG: u8 = 236;
 
@@ -10677,8 +10725,9 @@ impl App {
                 }
             }
         }
-        drop(conn);
         // File-side: drop folder
+        let mine: Vec<Identity> = self.config.identities.values().cloned().collect();
+        let (now, warn) = (database::now_secs(), self.config.theme_colors.feedback_warn);
         let dir = drafts_drop_dir();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for ent in entries.flatten() {
@@ -10696,13 +10745,19 @@ impl App {
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
                 let kind = DraftKind::from_path(&path);
-                let (subject, body_preview) = parse_draft_preview(&data, kind);
+                let (mut subject, body_preview) = parse_draft_preview(&data, kind);
+                // Stale when the user already answered by hand.
+                if let Some(at) = answered_after(&conn, kind, &data, ts, &mine) {
+                    let note = format!("(stale: you answered {})", fmt_answered(at, now));
+                    subject = format!("{} {}", subject, style::fg(&note, warn));
+                }
                 out.push(DraftCandidate {
                     source: DraftSource::File(path),
                     kind, subject, body_preview, data, created_at: ts,
                 });
             }
         }
+        drop(conn);
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         out
     }
@@ -16473,6 +16528,7 @@ fn format_timestamp(ts: i64, fmt: &str) -> String {
         "%d/%m %H:%M" => format!("{:02}/{:02} {:02}:{:02}", d, m, hours, mins),
         "%m/%d %H:%M" => format!("{:02}/{:02} {:02}:{:02}", m, d, hours, mins),
         "%Y-%m-%d %H:%M" => format!("{}-{:02}-{:02} {:02}:{:02}", y, m, d, hours, mins),
+        "%H:%M" => format!("{:02}:{:02}", hours, mins),
         "%d.%m %H:%M" => format!("{:02}.{:02} {:02}:{:02}", d, m, hours, mins),
         "%d %b %H:%M" => format!("{:02} {} {:02}:{:02}", d, month_name, hours, mins),
         "%b %d %H:%M" => format!("{} {:02} {:02}:{:02}", month_name, d, hours, mins),
@@ -18108,6 +18164,39 @@ fn the_top_line_counts_the_drafts_that_plus_lists() {
     assert_eq!(count_drafts(&conn, &dir, &[]).1, vec!["Alice".to_string()]);
     assert!(count_drafts(&conn, &dir, &[2]).1.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn a_draft_is_stale_once_the_user_answered_in_its_thread() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id TEXT, parent_id INTEGER,
+        sender TEXT NOT NULL, timestamp INTEGER NOT NULL, metadata TEXT);
+        INSERT INTO messages VALUES (1, 'q@example.com', NULL, 'alice@example.com', 100, '{}');
+        INSERT INTO messages VALUES (2, 'r@example.com', NULL, 'bob@example.com', 300, '{\"in_reply_to\":\"q@example.com\"}');
+        INSERT INTO messages VALUES (3, 'w-1', NULL, 'Alice Smith', 100, '{\"conversation_id\":\"c-1\"}');
+        INSERT INTO messages VALUES (4, 'w-2', NULL, 'Pat Doe', 300, '{\"conversation_id\":\"c-1\"}');
+        INSERT INTO messages VALUES (5, 'w-3', NULL, 'Pat Doe', 300, 'not json');").unwrap();
+    let mine = [Identity { name: "Pat Doe".into(), email: "pat@example.com".into(), ..Default::default() }];
+    let eml = "To: alice@example.com\nX-Kastrup-Reply-To: 1\n\nHi\n";
+    let ws = "Conv: c-1\n\nHi\n";
+    // Only someone else has answered the mail so far.
+    assert_eq!(answered_after(&conn, DraftKind::Email, eml, 200, &mine), None);
+    // A sent copy that names the Message-ID makes it stale.
+    conn.execute("INSERT INTO messages VALUES (6, 's@example.com', NULL, 'pat@example.com', 400,
+        '{\"references\":\"q@example.com\"}')", []).unwrap();
+    assert_eq!(answered_after(&conn, DraftKind::Email, eml, 200, &mine), Some(400));
+    // So does one hung under it by the Sent importer, but not one older than the draft.
+    conn.execute("INSERT INTO messages VALUES (7, 't@example.com', 1, 'Pat Doe <pat@example.com>', 500, '{}')", []).unwrap();
+    assert_eq!(answered_after(&conn, DraftKind::Email, eml, 200, &mine), Some(500));
+    assert_eq!(answered_after(&conn, DraftKind::Email, eml, 600, &mine), None);
+    // Workspace: the user's display name in the same conversation, after the draft.
+    assert_eq!(answered_after(&conn, DraftKind::Workspace, ws, 200, &mine), Some(300));
+    assert_eq!(answered_after(&conn, DraftKind::Workspace, ws, 300, &mine), None);
+    assert_eq!(answered_after(&conn, DraftKind::Workspace, "Conv: c-2\n\nHi\n", 0, &mine), None);
+    // No link header, or another kind: never stale.
+    assert_eq!(answered_after(&conn, DraftKind::Email, "To: a@example.com\n\nHi\n", 0, &mine), None);
+    assert_eq!(answered_after(&conn, DraftKind::Discord, "Channel: dm:1\n\nHi\n", 0, &mine), None);
 }
 
 #[cfg(test)]
