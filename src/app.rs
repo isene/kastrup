@@ -10668,6 +10668,31 @@ impl App {
         self.run_editor_compose_at(&template, None);
     }
 
+    /// For gluon's agenda (r on a meeting): a new mail to the organizer,
+    /// with the other guests in Cc, sent from the address that was invited.
+    pub fn write_about_meeting(&mut self, organizer: &str, guests: &[String], title: &str) {
+        let own: Vec<String> = self.config.identities.values().map(|i| i.email.clone())
+            .chain(std::iter::once(self.config.default_email.clone()))
+            .collect();
+        let invited = self.config.identities.values()
+            .find(|i| !i.email.is_empty()
+                && std::iter::once(organizer).chain(guests.iter().map(String::as_str))
+                    .any(|a| a.eq_ignore_ascii_case(&i.email)))
+            .cloned();
+        let (from, reply_to, sig) = self.compose_identity(invited.as_ref());
+        let (to, cc) = meeting_recipients(organizer, guests, &own);
+        let subject = if title.starts_with("Re:") { title.to_string() } else { format!("Re: {title}") };
+        self.compose_source_type = Some("email".into());
+        self.pending_reply_id = None;
+        let mut template = format!(
+            "From: {from}\nTo: {to}\nCc: {cc}\nBcc: \nReply-To: {reply_to}\nSubject: {subject}\n\n\n");
+        if !sig.is_empty() {
+            template.push_str(&sig);
+            template.push('\n');
+        }
+        self.run_editor_compose_at(&template, None);
+    }
+
     /// Gather draft candidates: rows from `postponed` table + any
     /// .eml files dropped under `~/.kastrup/drafts/`. Newest first.
     /// File-drop is the integration path for external tools (Claude
@@ -17161,6 +17186,46 @@ fn sender_avatar(sender: &str, sender_name: Option<&str>) -> (char, u8) {
     ];
     let color = PALETTE[(h as usize) % PALETTE.len()];
     (initial, color)
+}
+
+/// To and Cc for a mail about a meeting: the organizer, and the other
+/// guests in Cc. When the user organized it, the guests go in To.
+/// `own` holds the user's addresses, which are never written to.
+fn meeting_recipients(organizer: &str, guests: &[String], own: &[String]) -> (String, String) {
+    let mine = |a: &str| own.iter().any(|e| !e.is_empty() && a.eq_ignore_ascii_case(e.trim()));
+    let others: Vec<&str> = guests.iter().map(|g| g.trim())
+        .filter(|g| !g.is_empty() && !mine(g) && !g.eq_ignore_ascii_case(organizer.trim()))
+        .collect();
+    if organizer.trim().is_empty() || mine(organizer.trim()) {
+        (others.join(", "), String::new())
+    } else {
+        (organizer.trim().to_string(), others.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod meeting_recipients_tests {
+    use super::meeting_recipients;
+
+    fn v(list: &[&str]) -> Vec<String> { list.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn organizer_in_to_and_the_other_guests_in_cc() {
+        let own = v(&["me@example.com"]);
+        let guests = v(&["alice@example.org", "ME@example.com", "bob@example.org"]);
+        assert_eq!(meeting_recipients("alice@example.org", &guests, &own),
+            ("alice@example.org".into(), "bob@example.org".into()));
+    }
+
+    #[test]
+    fn own_meeting_writes_to_the_guests() {
+        let own = v(&["me@example.com", "work@example.net"]);
+        let guests = v(&["alice@example.org", "bob@example.org", "work@example.net"]);
+        assert_eq!(meeting_recipients("Work@example.net", &guests, &own),
+            ("alice@example.org, bob@example.org".into(), String::new()));
+        assert_eq!(meeting_recipients("", &guests, &own),
+            ("alice@example.org, bob@example.org".into(), String::new()));
+    }
 }
 
 /// Parse a JSON array string like `["a@b.com","c@d.com"]` into a comma-separated display string.
