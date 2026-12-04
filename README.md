@@ -343,9 +343,7 @@ Supported rule fields: `read`, `starred`, `folder`, `source_id`, `source_type`, 
 
 `sender` and `subject` always match anywhere and in any case, and `a|b`
 matches either word. `"notify": true` beside `rules` shows a desktop box
-(notify-send) for each new unread message in the view. `"bus": "work"`
-hands each one to the Claude session tagged work through fleet, which opens
-that session first when it is off. A view written by
+(notify-send) for each new unread message in the view. A view written by
 another program, such as sqlite3 or Claude, shows within five seconds.
 
 ## AI triage (`z` key)
