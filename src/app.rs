@@ -17559,12 +17559,12 @@ mod quote_tests {
 
     #[test]
     fn the_quote_goes_above_the_signature_or_at_the_end_and_never_twice() {
-        let q = "On 2026-09-10 06:20, Kumar wrote:\n> Hello\n> there\n";
+        let q = "On 2026-09-10 06:20, Alice wrote:\n> Hello\n> there\n";
         let draft = "From: a\nTo: b\n\nReply text.\n\n/Geir\n\n-- \nSig line\n";
         assert_eq!(quote_into_draft(draft, q),
-            "From: a\nTo: b\n\nReply text.\n\n/Geir\n\nOn 2026-09-10 06:20, Kumar wrote:\n> Hello\n> there\n\n-- \nSig line\n");
+            "From: a\nTo: b\n\nReply text.\n\n/Geir\n\nOn 2026-09-10 06:20, Alice wrote:\n> Hello\n> there\n\n-- \nSig line\n");
         let no_sig = "From: a\n\nReply text.\n";
-        assert_eq!(quote_into_draft(no_sig, q), "From: a\n\nReply text.\n\nOn 2026-09-10 06:20, Kumar wrote:\n> Hello\n> there\n");
+        assert_eq!(quote_into_draft(no_sig, q), "From: a\n\nReply text.\n\nOn 2026-09-10 06:20, Alice wrote:\n> Hello\n> there\n");
         let quoted = "From: a\n\nReply.\n\n> old\n\n-- \nSig\n";
         assert_eq!(quote_into_draft(quoted, q), quoted);
     }
@@ -17953,8 +17953,8 @@ mod tests {
     /// throughout.
     #[test]
     fn a_header_row_colours_the_whole_value() {
-        let row = header_row("From:", "Kumar S <k@example.com>", 2);
-        assert!(row.contains(&format!("{}Kumar S", crust::style::set_fg(2))),
+        let row = header_row("From:", "Alice S <k@example.com>", 2);
+        assert!(row.contains(&format!("{}Alice S", crust::style::set_fg(2))),
                 "the value has to open in the header colour: {:?}", row);
         let subject = header_row("Subject:", "No address in here", 1);
         assert!(subject.contains(&format!("{}No address in here", crust::style::set_fg(1))),
