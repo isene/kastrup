@@ -259,6 +259,37 @@ struct DraftCandidate {
     created_at: i64,
 }
 
+/// A chat draft taken out of `+` (a file or a scheduled row), kept so Esc
+/// on the review screen can put it back where it was. An email draft has
+/// its `postponed` row for that.
+struct Recalled {
+    source: DraftSource,
+    kind: DraftKind,
+    data: String,
+    at: i64,
+}
+
+/// Put a recalled chat draft back: the file again, or the row on its time.
+fn put_back(conn: &rusqlite::Connection, r: &Recalled, now: i64) -> bool {
+    match &r.source {
+        DraftSource::File(path) => std::fs::write(path, &r.data).is_ok(),
+        DraftSource::Scheduled(_) => conn.execute(
+            "INSERT INTO scheduled (kind, data, send_at, created_at) VALUES (?, ?, ?, ?)",
+            rusqlite::params![r.kind.tag(), r.data, r.at, now],
+        ).is_ok(),
+        DraftSource::Postponed(_) => false,
+    }
+}
+
+/// The order in `+`: drafts to send first, newest on top; mail already
+/// scheduled after them, the soonest first. `[n]` counts the first part.
+fn draft_order(c: &DraftCandidate) -> (bool, i64) {
+    match c.source {
+        DraftSource::Scheduled(_) => (true, c.created_at),
+        _ => (false, -c.created_at),
+    }
+}
+
 /// Move each draft in `send` into `scheduled`, due at `now`, and give
 /// the names moved. A draft is removed only once its row is in.
 fn queue_phone_sends(send: &std::path::Path, conn: &rusqlite::Connection, now: i64) -> Vec<String> {
@@ -1923,6 +1954,8 @@ pub struct App {
     /// nowhere. Cleared when the user cancels, which is a decision, and
     /// deleted when the wire says the mail went.
     draft_row: Option<i64>,
+    /// The chat draft being edited after `+`, to put back on Esc.
+    recalled: Option<Recalled>,
     /// Earliest `scheduled.send_at`, cached so the idle loop costs one
     /// integer compare instead of a query per wake. `None` = nothing
     /// scheduled. Refreshed whenever the table changes.
@@ -2727,6 +2760,7 @@ pub fn start(paint: bool) -> Option<App> {
         sent_note: None,
         send_queue: std::collections::VecDeque::new(),
         draft_row: None,
+        recalled: None,
         next_send_at: None,
         last_sched_check: 0,
         draft_count: 0,
@@ -10797,7 +10831,7 @@ impl App {
             }
         }
         drop(conn);
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(draft_order);
         out
     }
 
@@ -11013,8 +11047,9 @@ impl App {
     /// lost between here and the wire. Chat drafts send inline in one
     /// step and keep the old behaviour; the `postponed` table is
     /// email-shaped and would lose their kind.
-    fn consume_draft(&mut self, source: &DraftSource, data: &str, kind: DraftKind) {
+    fn consume_draft(&mut self, source: &DraftSource, data: &str, kind: DraftKind, at: i64) {
         let email = kind == DraftKind::Email;
+        self.recalled = (!email).then(|| Recalled { source: source.clone(), kind, data: data.to_string(), at });
         match source {
             DraftSource::Postponed(id) => {
                 if email { self.draft_row = Some(*id); return; }
@@ -11072,6 +11107,19 @@ impl App {
 
     /// Move the compose's row to the drafts folder, where both gluons
     /// list it. The row stays if the file cannot be written.
+    /// Esc on a recalled chat draft: back in the drop folder, or back on
+    /// its time in `scheduled`. It was taken out when it was picked.
+    fn put_back_recalled(&mut self) {
+        let Some(r) = self.recalled.take() else { return };
+        {
+            let conn = self.db.conn.lock().unwrap();
+            if !put_back(&conn, &r, database::now_secs()) {
+                log::info("recall: could not put the chat draft back");
+            }
+        }
+        self.refresh_next_send_at();
+    }
+
     fn park_draft_row(&mut self) {
         if let Some(id) = self.draft_row.take() {
             let conn = self.db.conn.lock().unwrap();
@@ -11238,9 +11286,9 @@ impl App {
                 DraftPick::Load(i) => {
                     let c = &candidates[i];
                     log::info("recall: draft picked, consuming");
-                    let (source, kind) = (c.source.clone(), c.kind);
+                    let (source, kind, at) = (c.source.clone(), c.kind, c.created_at);
                     let mut data = c.data.clone();
-                    self.consume_draft(&source, &data, kind);
+                    self.consume_draft(&source, &data, kind, at);
                     log::info("recall: draft consumed");
                     // X-Kastrup-Reply-To / X-Kastrup-Forward-Of pseudo-
                     // headers let a drop-file draft (e.g. from a Claude
@@ -12776,6 +12824,7 @@ impl App {
                                     // to send. A new one is thrown away.
                                     if recalled {
                                         self.park_draft_row();
+                                        self.put_back_recalled();
                                         self.set_feedback("Kept in the drafts (+ to recall)", tc.feedback_info);
                                     } else {
                                         self.drop_draft_row();
@@ -18349,4 +18398,38 @@ fn a_deleted_image_is_not_called_no_images() {
     let gone = image_fetch_failure("download-file failed: download_file HTTP 404: {\"title\":\"NotFound\"}");
     assert!(gone.starts_with("The image is gone from the server"));
     assert_eq!(image_fetch_failure("no login\nmore"), "The image could not be fetched: no login");
+}
+
+#[cfg(test)]
+#[test]
+fn plus_lists_drafts_first_and_puts_a_chat_draft_back_on_esc() {
+    let c = |source, at| DraftCandidate {
+        source, kind: DraftKind::Email, subject: String::new(),
+        body_preview: String::new(), data: String::new(), created_at: at,
+    };
+    let mut list = vec![
+        c(DraftSource::Scheduled(1), 900), c(DraftSource::File("a".into()), 100),
+        c(DraftSource::Scheduled(2), 800), c(DraftSource::Postponed(3), 200),
+    ];
+    list.sort_by_key(draft_order);
+    let order: Vec<i64> = list.iter().map(|d| d.created_at).collect();
+    // The drafts to send, newest first, then the scheduled, soonest first.
+    assert_eq!(order, vec![200, 100, 800, 900]);
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE scheduled (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+        data TEXT NOT NULL, send_at INTEGER NOT NULL, created_at INTEGER NOT NULL, last_error TEXT);").unwrap();
+    let sms = Recalled { source: DraftSource::Scheduled(7), kind: DraftKind::Gateway,
+        data: "Channel: sms:Alice\n\nHi\n".into(), at: 1_900_000_000 };
+    assert!(put_back(&conn, &sms, 5));
+    let row: (String, String, i64) = conn.query_row("SELECT kind, data, send_at FROM scheduled", [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(row, ("gateway".into(), sms.data.clone(), 1_900_000_000));
+
+    let path = std::env::temp_dir().join(format!("kastrup-put-back-{}.workspace", std::process::id()));
+    let file = Recalled { source: DraftSource::File(path.clone()), kind: DraftKind::Workspace,
+        data: "Conv: x\n\nHi\n".into(), at: 0 };
+    assert!(put_back(&conn, &file, 5));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), file.data);
+    let _ = std::fs::remove_file(&path);
 }
