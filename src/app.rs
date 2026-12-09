@@ -282,11 +282,11 @@ fn queue_phone_sends(send: &std::path::Path, conn: &rusqlite::Connection, now: i
     moved
 }
 
-/// How many drafts `+` lists: postponed rows not on their way out,
-/// scheduled rows, and the files in the drop folder that the picker
-/// reads (dotfiles are left out there too). Also who each failed send
-/// was for, from the same rows.
-fn count_drafts(conn: &rusqlite::Connection, dir: &std::path::Path, in_flight: &[i64]) -> (usize, Vec<String>) {
+/// How many drafts `+` lists: postponed rows not on their way out and
+/// the files in the drop folder that the picker reads (dotfiles are left
+/// out there too). Then the scheduled rows, counted apart since they need
+/// nothing more from the user. Also who each failed send was for.
+fn count_drafts(conn: &rusqlite::Connection, dir: &std::path::Path, in_flight: &[i64]) -> (usize, usize, Vec<String>) {
     let mut n = 0;
     let mut unsent = Vec::new();
     if let Ok(mut stmt) = conn.prepare("SELECT id, failed FROM postponed ORDER BY created_at DESC") {
@@ -298,14 +298,14 @@ fn count_drafts(conn: &rusqlite::Connection, dir: &std::path::Path, in_flight: &
             }
         }
     }
-    n += conn.query_row("SELECT COUNT(*) FROM scheduled", [], |r| r.get::<_, i64>(0))
+    let later = conn.query_row("SELECT COUNT(*) FROM scheduled", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0) as usize;
     if let Ok(entries) = std::fs::read_dir(dir) {
         n += entries.flatten()
             .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().is_file())
             .count();
     }
-    (n, unsent)
+    (n, later, unsent)
 }
 
 /// When a draft file went stale: the time of the user's newest message
@@ -1937,6 +1937,8 @@ pub struct App {
     /// minute check, after `+`, and when the drop folder changes; the
     /// top line only reads it.
     draft_count: usize,
+    /// Messages scheduled to go later, shown apart and quiet.
+    scheduled_count: usize,
     /// The drop folder's mtime at the last look. A file put in or taken
     /// out changes it, so one stat per wake finds a new draft.
     drafts_mtime: Option<std::time::SystemTime>,
@@ -2728,6 +2730,7 @@ pub fn start(paint: bool) -> Option<App> {
         next_send_at: None,
         last_sched_check: 0,
         draft_count: 0,
+        scheduled_count: 0,
         drafts_mtime: None,
         unsent: Vec::new(),
         relay_kill: relay_kill.clone(),
@@ -3124,10 +3127,15 @@ impl App {
 
     /// "✗ Not sent to X" while a failed send waits in the drafts, with
     /// how many more. Gone once it is sent or deleted.
-    /// Under gluon: how many messages `+` lists (drafts, postponed and
-    /// scheduled), the number in kastrup's own top bar.
+    /// Under gluon: how many drafts and postponed messages `+` lists, the
+    /// number in kastrup's own top bar.
     pub fn draft_count(&self) -> usize {
         self.draft_count
+    }
+
+    /// Under gluon: how many messages are scheduled to go later.
+    pub fn scheduled_count(&self) -> usize {
+        self.scheduled_count
     }
 
     /// Under gluon: whether a message is tagged, and tag it or not, so a
@@ -3961,9 +3969,15 @@ impl App {
         } else {
             format!("{}{}", badges_str, counts_str)
         };
-        // Drafts waiting in `+`: `[3]` at the end of the line.
+        // Drafts waiting in `+`: `[3]` at the end of the line. Scheduled
+        // mail needs nothing from the user, so it is quiet: `2 later`.
         let right_info = if self.draft_count > 0 {
             format!("{}  {}", right_info, style::fg(&format!("[{}]", self.draft_count), tc.accent))
+        } else {
+            right_info
+        };
+        let right_info = if self.scheduled_count > 0 {
+            format!("{}  {}", right_info, style::fg(&format!("{} later", self.scheduled_count), tc.hint_fg))
         } else {
             right_info
         };
@@ -10830,7 +10844,7 @@ impl App {
             .chain(self.send_queue.iter().filter_map(|q| q.postponed_id))
             .collect();
         let conn = self.db.conn.lock().unwrap();
-        (self.draft_count, self.unsent) = count_drafts(&conn, &drafts_drop_dir(), &in_flight);
+        (self.draft_count, self.scheduled_count, self.unsent) = count_drafts(&conn, &drafts_drop_dir(), &in_flight);
     }
 
     /// Re-read the earliest due time. One query, only when the table
@@ -18218,16 +18232,18 @@ fn the_top_line_counts_the_drafts_that_plus_lists() {
         data TEXT NOT NULL, send_at INTEGER NOT NULL, created_at INTEGER NOT NULL, last_error TEXT);
         INSERT INTO postponed (data, created_at) VALUES ('a', 1), ('b', 2);
         INSERT INTO scheduled (kind, data, send_at, created_at) VALUES ('email', 'c', 9, 1);").unwrap();
-    // Two postponed, one scheduled, one file; the dotfile and the folder are not drafts.
-    assert_eq!(count_drafts(&conn, &dir, &[]).0, 4);
+    // Two postponed and one file; the dotfile and the folder are not drafts.
+    // The scheduled row is counted apart.
+    let (n, later, _) = count_drafts(&conn, &dir, &[]);
+    assert_eq!((n, later), (3, 1));
     // A postponed row on its way out is hidden in `+`, so it is not counted.
-    assert_eq!(count_drafts(&conn, &dir, &[1]).0, 3);
+    assert_eq!(count_drafts(&conn, &dir, &[1]).0, 2);
     // No drop folder: the rows alone.
-    assert_eq!(count_drafts(&conn, &dir.join("none"), &[]).0, 3);
+    assert_eq!(count_drafts(&conn, &dir.join("none"), &[]).0, 2);
     // A failed send is named until its row goes, and not while it is on the wire again.
     conn.execute("UPDATE postponed SET failed = 'Alice' WHERE id = 2", []).unwrap();
-    assert_eq!(count_drafts(&conn, &dir, &[]).1, vec!["Alice".to_string()]);
-    assert!(count_drafts(&conn, &dir, &[2]).1.is_empty());
+    assert_eq!(count_drafts(&conn, &dir, &[]).2, vec!["Alice".to_string()]);
+    assert!(count_drafts(&conn, &dir, &[2]).2.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
