@@ -16209,7 +16209,9 @@ fn parse_ical_summary(ical: &str) -> String {
     if !e.summary.is_empty() { lines.push(format!("{}  {}", lbl("WHAT:"), hi(&e.summary))); }
     let when = e.when();
     if !when.is_empty() { lines.push(format!("{}  {}", lbl("WHEN:"), val(&when))); }
-    if !e.timezone.is_empty() { lines.push(format!("{}  {}", lbl("  TZ:"), style::fg(&e.timezone, 245))); }
+    // A time the file gave a zone for is shown in the reader's own zone,
+    // so only a time left as written needs its zone beside it.
+    if !e.timezone.is_empty() && e.start_utc.is_none() { lines.push(format!("{}  {}", lbl("  TZ:"), style::fg(&e.timezone, 245))); }
     if !e.location.is_empty() { lines.push(format!("{} {}", lbl("WHERE:"), val(&e.location))); }
     if !e.recurrence.is_empty() { lines.push(format!("{} {}", lbl("RECUR:"), val(&e.recurrence))); }
     if !e.status.is_empty() {

@@ -256,9 +256,10 @@ dependencies = [
 
 [[package]]
 name = "fe2o3-mail"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "encoding_rs",
+ "libc",
  "regex",
  "serde",
  "serde_json",
@@ -551,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "kastrup"
-version = "0.3.136"
+version = "0.3.137"
 dependencies = [
  "base64",
  "fe2o3-crust",
