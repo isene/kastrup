@@ -269,6 +269,12 @@ different ids.
 The file is rebuilt when a view changes or new mail lands, and written
 only when its content changed.
 
+While kastrup runs, it also writes `awake-<host>`, the time as a Unix
+number, at most every ten minutes. When the file is more than 25 minutes
+old, the phone takes the laptop to be asleep. A newer mail that no view's
+rules take then goes in the first view, so it still gets a notice. The
+cost is one small write and one Syncthing transfer every ten minutes.
+
 The same file names the save folders (`s1`, `s2`, …) by the short names
 the `s` hint shows. The phone's Save writes `mail-save-<device>.txt`, a
 Message-ID, the key and a time per line, and kastrup files each mail as

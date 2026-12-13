@@ -72,6 +72,10 @@ pub struct ReadSync {
     sent_dir: PathBuf,
     sent_mtime: i64,
     host: String,
+    /// `awake-<host>`: the time, so the phone can tell we are awake, and
+    /// when we last wrote it.
+    awake_file: PathBuf,
+    awake_at: i64,
 }
 
 fn mtime(p: &Path) -> i64 {
@@ -105,11 +109,12 @@ impl ReadSync {
         let deletes_file = dir.join(format!("mail-delete-{}.txt", host));
         let deletes_last = std::fs::read_to_string(&deletes_file).unwrap_or_default();
         let sent_dir = dir.join("sent");
+        let awake_file = dir.join(format!("awake-{}", host));
         let mut rs = Self {
             dir, mine, marks, others: Vec::new(), drops: Vec::new(), gone: Vec::new(),
             saves: Vec::new(), filed: Vec::new(), dir_mtime: 0,
             days: days.max(1), views_file, views_last, deletes_file, deletes_last,
-            sent_dir, sent_mtime: 0, host,
+            sent_dir, sent_mtime: 0, host, awake_file, awake_at: 0,
         };
         rs.rescan();
         Some(rs)
@@ -240,6 +245,18 @@ impl ReadSync {
     /// Rows a phone saved to a folder, with the save key, once.
     pub fn take_filed(&mut self) -> Vec<(i64, String)> {
         std::mem::take(&mut self.filed)
+    }
+
+    /// Tell the phone we are awake: the time in `awake-<host>`, at most
+    /// every ten minutes, so one small Syncthing transfer each. A phone
+    /// that hears nothing for 25 minutes takes the laptop to be asleep,
+    /// and puts the mail it fetches itself, that no view takes, in view 1.
+    pub fn beat(&mut self) {
+        let now = now_secs();
+        if now - self.awake_at < 600 { return; }
+        if std::fs::write(&self.awake_file, now.to_string()).is_ok() {
+            self.awake_at = now;
+        }
     }
 
     /// The oldest timestamp the phone still holds mail for.
@@ -646,5 +663,20 @@ mod tests {
         let a = views_json(&[view("1", &["b@x", "a@x"])], &[], &[]);
         let b = views_json(&[view("1", &["a@x", "b@x"])], &[], &[]);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn the_awake_file_is_written_at_most_every_ten_minutes() {
+        let dir = std::env::temp_dir().join(format!("kastrup-beat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rs = ReadSync::new(dir.to_str().unwrap(), 60).unwrap();
+        let file = dir.join(format!("awake-{}", rs.host));
+        rs.beat();
+        let first: i64 = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+        assert!((now_secs() - first).abs() < 5);
+        std::fs::write(&file, "1").unwrap();
+        rs.beat();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1", "no second write within ten minutes");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

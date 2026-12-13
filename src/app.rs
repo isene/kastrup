@@ -3436,6 +3436,7 @@ impl App {
                     let mut gone = Vec::new();
                     let mut filed = Vec::new();
                     if let Some(ref mut rs) = self.read_sync {
+                        rs.beat();
                         if ours || rs.others_changed() {
                             if rs.sync(&self.db) > 0 {
                                 // The phone moved something; our own
